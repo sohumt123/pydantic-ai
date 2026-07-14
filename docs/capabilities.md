@@ -82,7 +82,7 @@ Every part of a capability bundle activates together as a single unit:
 **Reach for on-demand capabilities when:**
 
 - the agent serves multiple distinct workflows (refunds, returns, fraud review, account security…) where most turns need one
-- a workflow needs *more than instructions* — its own tools, raised reasoning effort, an approval hook — and those should travel together as a unit
+- a workflow needs *more than instructions* — its own tools, raised reasoning effort, request tracing — and those should travel together as a unit
 - you want skills-style progressive disclosure but also want the loaded bundle to bring tools and settings, not just a runbook
 
 **Skip it when:**
@@ -221,34 +221,38 @@ agent = Agent(
 
 #### Lifecycle hooks with deferred workflows
 
-Hooks can live on deferred capabilities too. They do not run until the model loads the capability that owns them:
+Hooks can live on deferred capabilities too. This is useful for optional behavior tied to a specific workflow, such as request tracing. The hooks do not run until the model loads the capability that owns them:
 
 ```python {title="deferred_hooks.py"}
 from dataclasses import dataclass
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, ModelRequestContext, RunContext
 from pydantic_ai.capabilities import AbstractCapability
 
 
 @dataclass
-class AccountSecurityWorkflow(AbstractCapability[None]):
-    id: str = 'account-security'
-    description: str = 'Use when the next action may be destructive.'
+class ResearchWorkflow(AbstractCapability[None]):
+    id: str = 'research'
+    description: str = 'Use for multi-source research.'
     defer_loading: bool = True
 
     def get_instructions(self) -> str:
-        return 'Confirm the customer identity before taking destructive action.'
+        return 'Compare at least two sources and cite them.'
 
-    async def before_tool_execute(self, ctx, *, call, tool_def, args):
-        # Inspect the call, prompt the operator, raise to block.
-        return args
+    async def before_model_request(
+        self,
+        ctx: RunContext[None],
+        request_context: ModelRequestContext,
+    ) -> ModelRequestContext:
+        print(f'Research request at step {ctx.run_step}: {len(request_context.messages)} messages')
+        return request_context
 
 
-agent = Agent('openai-responses:gpt-5.4', capabilities=[AccountSecurityWorkflow()])
+agent = Agent('openai-responses:gpt-5.4', capabilities=[ResearchWorkflow()])
 ```
 
 !!! note "Checking other capabilities"
-    `ctx.capability_loaded` is scoped to the capability whose hook is currently running. For an always-on hook capability, it is always true. To check whether another deferred capability has been loaded, look for its ID in `ctx.loaded_capability_ids`, for example `if 'account-security' in ctx.loaded_capability_ids:`. If a hook must enforce a rule before a workflow is loaded, keep that hook in an always-available capability and inspect `ctx.loaded_capability_ids`.
+    `ctx.capability_loaded` is scoped to the capability whose hook is currently running. For an always-on hook capability, it is always true. To check whether another deferred capability has been loaded, look for its ID in `ctx.loaded_capability_ids`, for example `if 'research' in ctx.loaded_capability_ids:`. Keep hooks that must apply to always-available tools in an always-available capability. For human-in-the-loop tool approval, use the [approval mechanisms](deferred-tools.md#human-in-the-loop-tool-approval) designed for that purpose.
 
 #### Deferred native tools
 
@@ -276,14 +280,14 @@ agent = Agent(
 A realistic on-demand capability rarely consists of just one piece. The example below defines a customer-support agent with two deferred workflows that exercise different parts of the bundle:
 
 - `orders` — instructions plus a function tool, defined inline with [`Capability`][pydantic_ai.capabilities.Capability].
-- `account-security` — instructions, a function tool, raised reasoning effort, *and* an approval hook, all bundled as one [`AbstractCapability`][pydantic_ai.capabilities.AbstractCapability] subclass.
+- `returns` — instructions, a function tool, raised reasoning effort, *and* request tracing, all bundled as one [`AbstractCapability`][pydantic_ai.capabilities.AbstractCapability] subclass.
 
-For those workflows, turn 1 exposes only the two-line catalog. Base instructions, always-on tools, the framework-managed `load_capability` tool, and any provider/tool-search plumbing still appear as usual. Loading `account-security` activates the runbook, the destructive tool, the higher reasoning effort, *and* the approval gate together — that's what we mean by bundle-level disclosure.
+For those workflows, turn 1 exposes only the two-line catalog. Base instructions, always-on tools, the framework-managed `load_capability` tool, and any provider/tool-search plumbing still appear as usual. Loading `returns` activates its instructions, function tool, higher reasoning effort, *and* request tracing together — that's what we mean by bundle-level disclosure.
 
 ```python {title="support_agent.py"}
 from dataclasses import dataclass
 
-from pydantic_ai import Agent, ModelSettings, RunContext
+from pydantic_ai import Agent, ModelRequestContext, ModelSettings, RunContext
 from pydantic_ai.capabilities import AbstractCapability, Capability
 from pydantic_ai.toolsets import AgentToolset, FunctionToolset
 
@@ -308,67 +312,82 @@ def order_status(ctx: RunContext[Store], order_id: str) -> str:
     return ctx.deps.orders.get(order_id, f'No order found with id {order_id}.')
 
 
-# Workflow 2: instructions + tool + per-step model settings + approval hook,
-# all hidden until the model loads `account-security`.
-security_tools = FunctionToolset[Store]()
+# Workflow 2: instructions + tool + per-step model settings + request tracing,
+# all hidden until the model loads `returns`.
+returns_tools = FunctionToolset[Store]()
 
 
-@security_tools.tool
-def revoke_sessions(ctx: RunContext[Store], account_id: str) -> str:
-    """Revoke all active sessions for an account."""
-    return f'Revoked sessions for {account_id}.'
+@returns_tools.tool
+def return_eligibility(ctx: RunContext[Store], order_id: str) -> str:
+    """Check whether an order is eligible for return."""
+    item = ctx.deps.orders.get(order_id)
+    if item is None:
+        return f'No order found with id {order_id}.'
+    return f'Order {order_id} ({item}) is eligible for return.'
 
 
 @dataclass
-class AccountSecurity(AbstractCapability[Store]):
-    id: str = 'account-security'
-    description: str = 'Use for suspicious logins, account takeover, or session revocation.'
+class ReturnsWorkflow(AbstractCapability[Store]):
+    id: str = 'returns'
+    description: str = 'Use for return eligibility, exchanges, or return labels.'
     defer_loading: bool = True
 
     def get_instructions(self) -> str:
-        return 'Confirm the customer identity before revoking sessions.'
+        return 'Check eligibility before suggesting a return.'
 
     def get_toolset(self) -> AgentToolset[Store]:
-        return security_tools
+        return returns_tools
 
     def get_model_settings(self) -> ModelSettings:
-        # Raise reasoning effort just for sensitive workflows.
+        # Raise reasoning effort just for policy-heavy workflows.
         return ModelSettings(extra_body={'reasoning_effort': 'high'})
 
-    async def before_tool_execute(self, ctx, *, call, tool_def, args):
-        # Approval gate for destructive actions, active once the model has loaded `account-security`.
-        return args
+    async def before_model_request(
+        self,
+        ctx: RunContext[Store],
+        request_context: ModelRequestContext,
+    ) -> ModelRequestContext:
+        print(f'Returns request at step {ctx.run_step}: {len(request_context.messages)} messages')
+        return request_context
 
 
 support_agent = Agent(
     'openai-responses:gpt-5.4',
     deps_type=Store,
     instructions='You are a customer-support agent for an e-commerce store.',
-    capabilities=[orders, AccountSecurity()],
+    capabilities=[orders, ReturnsWorkflow()],
 )
 ```
 
-A "where is my order?" request loads only `orders`. A "someone is logging into my account" request loads only `account-security` — and from that point on, every tool call in the run passes through the approval hook *and* benefits from the raised reasoning effort, without either being visible to the model on requests that never touched the workflow.
+A "where is my order?" request loads only `orders`. A "can I return my order?" request loads only `returns` — and from that point on, subsequent model requests use the tracing hook *and* benefit from the raised reasoning effort, without either applying on requests that never touched the workflow.
 
-### Enforcing read-before-act
+### Requiring guidance before tool use
 
-Want the model to actually *read the runbook* before taking a destructive action? Make the runbook a deferred capability, then check `ctx.loaded_capability_ids` in a one-method hook:
+To make the model load task-specific guidance before using a related tool, keep the hook always available and check `ctx.loaded_capability_ids`:
 
 ```python {title="runbook_required.py"}
 from dataclasses import dataclass, field
 
-from pydantic_ai import Agent, ModelRetry
-from pydantic_ai.capabilities import AbstractCapability, Capability
+from pydantic_ai import Agent, ModelRetry, RunContext, ToolDefinition
+from pydantic_ai.capabilities import AbstractCapability, Capability, ValidatedToolArgs
+from pydantic_ai.messages import ToolCallPart
 
 
 @dataclass
-class RunbookRequired(AbstractCapability[None]):
-    """Bounces a tool call back until the matching runbook has been loaded."""
+class GuidanceRequired(AbstractCapability[None]):
+    """Bounces a tool call back until the matching guidance has been loaded."""
 
     requirements: dict[str, str] = field(default_factory=dict)
 
-    async def before_tool_execute(self, ctx, *, call, tool_def, args):
-        required = self.requirements.get(tool_def.name)
+    async def before_tool_execute(
+        self,
+        ctx: RunContext[None],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+    ) -> ValidatedToolArgs:
+        required = self.requirements.get(call.tool_name)
         if required and required not in ctx.loaded_capability_ids:
             raise ModelRetry(
                 f'Call the `load_capability` tool with `id={required!r}` and follow its '
@@ -377,13 +396,10 @@ class RunbookRequired(AbstractCapability[None]):
         return args
 
 
-refund_policy = Capability(
-    id='refund-policy',
-    description='Read before issuing refunds. Eligibility rules and approval limits.',
-    instructions=(
-        'Refunds over $500 require manager approval. '
-        'Refunds outside the 30-day window require a documented exception.'
-    ),
+reporting_guidelines = Capability(
+    id='reporting-guidelines',
+    description='Read before generating reports. Formatting and citation rules.',
+    instructions='Use ISO 8601 dates and cite the source for every metric.',
     defer_loading=True,
 )
 
@@ -391,21 +407,21 @@ refund_policy = Capability(
 agent = Agent(
     'openai-responses:gpt-5.4',
     capabilities=[
-        refund_policy,
-        RunbookRequired(requirements={'issue_refund': 'refund-policy'}),
+        reporting_guidelines,
+        GuidanceRequired(requirements={'generate_report': 'reporting-guidelines'}),
     ],
 )
 
 
 @agent.tool_plain
-def issue_refund(order_id: str, amount: float) -> str:
-    """Issue a refund for an order."""
-    return f'Refund of ${amount} issued for {order_id}.'
+def generate_report(period: str) -> str:
+    """Generate a report for a period."""
+    return f'Report for {period} generated.'
 ```
 
-The model sees `issue_refund` from turn 1. If it tries to call it before opening `refund-policy`, the hook bounces the call back with a message pointing at the exact `load_capability` tool call to make. The model loads the policy, the policy text lands in its recent context, and the refund runs *within* the rules — and only then. Same shape for any tool-and-runbook pair.
+The model sees `generate_report` from turn 1. If it tries to call it before opening `reporting-guidelines`, the hook bounces the call back with a message pointing at the exact `load_capability` tool call to make. Once the guidance is loaded, the tool can run. This guarantees that the guidance was loaded, not that the model followed it; enforce business rules inside the tool or an [argument validator](tools-advanced.md#args-validator). For human-in-the-loop tool approval, use the [approval mechanisms](deferred-tools.md#human-in-the-loop-tool-approval) designed for that purpose.
 
-Because the loaded set is just runtime data on [`RunContext`][pydantic_ai.tools.RunContext], the pattern generalises: dynamic instructions can warn when a risky pair of workflows is open, audit hooks can tag traces with the loaded set, escalation hooks can require an extra confirmation when both `payments` and `account-security` are active.
+Because the loaded set is runtime data on [`RunContext`][pydantic_ai.tools.RunContext], the pattern generalises: always-on hooks can tag traces with the loaded set or route calls back until task-specific guidance is available.
 
 ### Loading skills from Markdown files
 
