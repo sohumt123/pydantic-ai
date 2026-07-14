@@ -172,7 +172,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
     The tool-side mirror of `loaded_capability_ids`: the runtime-revealed subset that
     `ToolSearchToolset.get_tools` reads to decide which deferred tools to make visible this
     turn. Populated during run preparation from message history. Use `available_tool_names`
-    for the full set of currently-callable tools (always-visible plus these).
+    for the full model-facing disclosure set (always-visible plus these).
     Managed by the framework: safe to read, but don't mutate it directly.
     """
 
@@ -183,7 +183,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
 
     @property
     def available_capability_ids(self) -> set[str]:
-        """IDs of the capabilities whose contributions are live to the model right now.
+        """IDs of the capabilities the runtime currently treats as available.
 
         The capability-side mirror of `available_tool_names`: `available = auto/always ∪
         runtime-revealed`. Here that's the non-deferred capabilities (`defer_loading` not
@@ -196,9 +196,11 @@ class RunContext(Generic[RunContextAgentDepsT]):
         Reliable from `before_run` onwards: the `capabilities` registry is seeded once at
         run start, and `loaded_capability_ids` is refreshed from history before each model
         request, so the loaded subset grows across steps as the model loads capabilities.
-        Because it grows step by step, where you read it in the
-        [hook order](../hooks.md#hook-ordering) determines what you see — e.g. a capability
-        loaded during one step is not reflected until the next step's hooks.
+        Loading updates the shared set immediately, before the next model request receives
+        the capability's instructions and tool definitions. Where you read it in the
+        [hook order](../hooks.md#hook-ordering) therefore determines what you see: hook
+        dispatches later in the same graph step may observe a capability loaded earlier in
+        that step.
         """
         return {
             id for id, cap in self.capabilities.items() if cap.defer_loading is not True
@@ -206,7 +208,7 @@ class RunContext(Generic[RunContextAgentDepsT]):
 
     @property
     def available_tool_names(self) -> set[str]:
-        """Names of function tools the model can call on the current turn.
+        """Names of function tools currently available for model-facing disclosure.
 
         The visible subset of [`tools`][pydantic_ai.tools.RunContext.tools]: always-visible
         tools, tools revealed via [tool search](../tools-advanced.md#tool-search), and tools
@@ -217,6 +219,9 @@ class RunContext(Generic[RunContextAgentDepsT]):
         `wrap_model_request`, `after_model_request`) and tool hooks. In earlier hooks like
         `before_run` it falls back to `discovered_tool_names` (reconstructed from history).
         See [hook ordering](../hooks.md#hook-ordering) for how timing affects what you see.
+        A same-step capability load can add names before the next model request receives
+        their definitions, so this set is neither evidence of what the model has already
+        seen nor an execution allowlist.
         """
         if self.tool_manager is None or self.tool_manager.tools is None:
             return set[str]() | self.discovered_tool_names
@@ -245,7 +250,10 @@ class RunContext(Generic[RunContextAgentDepsT]):
 
     @property
     def tools(self) -> dict[str, ToolDefinition]:
-        """All tool definitions present this turn, keyed by name (includes still-deferred ones). Index `available_tool_names` into this for the callable subset."""
+        """All tool definitions present this turn, keyed by name (includes still-deferred ones).
+
+        Index `available_tool_names` into this for the runtime's disclosure subset.
+        """
         if self.tool_manager is None or self.tool_manager.tools is None:
             return {}
         return {name: tool.tool_def for name, tool in self.tool_manager.tools.items()}

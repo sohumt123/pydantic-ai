@@ -25,6 +25,7 @@ Use tool search instead when the agent has a large flat tool catalog and the mod
 - Keep hot-path tools and universal instructions eager when they are used most turns.
 - Prefer a few coherent capability bundles over dozens of tiny capabilities that force the model to plan its own dependency graph.
 - Do not hide information the model needs to decide which capability to load; that belongs in the capability description or always-on routing instructions.
+- Treat deferral as model-facing progressive disclosure, not an execution security boundary. Keep mandatory checks always on or enforce them inside the tool.
 
 ## Minimal Pattern
 
@@ -63,15 +64,17 @@ agent = Agent(
 Initial request:
 
 - deferred capability instructions are not included
-- deferred capability function tools are present in the framework toolset but marked with `defer_loading=True`; they go through client-executed local search, so the provider's hosted search never sees them, and they are not callable until the capability loads
+- deferred capability function tools are present in the framework toolset but marked with `defer_loading=True`; they go through client-executed local search, so their definitions are hidden from the model until the capability loads
 - non-deferred capabilities are treated as already loaded
 - the framework adds `load_capability` if any deferred capability exists
+
+Deferred function tools remain registered in the runtime tool manager. A model that emits a known hidden tool name can currently reach execution before loading; this is tracked in [pydantic-ai#6472](https://github.com/pydantic/pydantic-ai/issues/6472). Do not rely on deferral for authorization, validation, or human approval. Put mandatory checks in an always-available hook or tool wrapper, an argument validator, or the tool function itself. Use deferred tool approval for human-in-the-loop execution decisions.
 
 When `load_capability` succeeds:
 
 - the call is typed as a capability-load message part
 - the return may include resolved capability instructions and owned toolset instructions
-- the capability id is added to `ctx.available_capability_ids`
+- the capability id is added to `ctx.loaded_capability_ids`, which makes it appear in the computed `ctx.available_capability_ids`
 - tools owned by the loaded capability become visible on later steps
 - `load_capability` remains visible so the tool set stays stable
 
@@ -119,7 +122,7 @@ account_capability = AccountCapability(id='account-management', defer_loading=Tr
 - `load_capability` is reserved when any deferred capability exists.
 - Deferred capability instructions and model settings activate only after the capability is loaded.
 - Both function and native tools defer with the capability. Deferring a native tool delays its definition entering the request, which breaks the prompt-cache prefix on load — only worth it for tools that materially bloat the prompt.
-- Capability-level `defer_loading=True` gates the bundle as a unit. Once the model loads the capability, all tools owned by that deferred capability become visible together. Use tool-level `defer_loading=True` outside a deferred capability when individual tools should stay behind `search_tools`.
+- Capability-level `defer_loading=True` reveals the bundle to the model as a unit. Once the model loads the capability, all tools owned by that deferred capability become visible together. Use tool-level `defer_loading=True` outside a deferred capability when individual tools should stay behind `search_tools`.
 
 ## Choosing Between Deferral Mechanisms
 

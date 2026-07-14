@@ -74,21 +74,21 @@ Both sync and async hook functions are accepted. Sync functions are automaticall
 
 ### On-demand hooks
 
-[`Hooks`][pydantic_ai.capabilities.Hooks] is a capability, so it can be loaded on demand just like any other capability. This is useful for optional, user-requested behavior such as request tracing:
+[`Hooks`][pydantic_ai.capabilities.Hooks] is a capability, so it can be loaded on demand just like any other capability. This is useful for optional, user-requested behavior such as verbose request logging:
 
 ```python {title="deferred_hooks_capability.py"}
 from pydantic_ai import Agent, ModelRequestContext, RunContext
 from pydantic_ai.capabilities import Hooks
 
-tracing_hooks = Hooks(
-    id='request-tracing',
-    description='Use when the user asks to trace model requests.',
+request_logging_hooks = Hooks(
+    id='request-logging',
+    description='Use when the user asks for verbose request diagnostics.',
     defer_loading=True,
 )
 
 
-@tracing_hooks.on.before_model_request
-async def trace_request(
+@request_logging_hooks.on.before_model_request
+async def log_request(
     ctx: RunContext[None],
     request_context: ModelRequestContext,
 ) -> ModelRequestContext:
@@ -96,14 +96,14 @@ async def trace_request(
     return request_context
 
 
-agent = Agent('openai-responses:gpt-5.4', capabilities=[tracing_hooks])
+agent = Agent('openai-responses:gpt-5.4', capabilities=[request_logging_hooks])
 ```
 
 You do not need to guard hooks owned by a deferred `Hooks` instance with `ctx.capability_loaded`; Pydantic AI skips those hooks until the model calls the `load_capability` tool for that capability. Once the hook runs, `ctx.capability_loaded` is true for that hook's owning capability. To check a different capability, inspect `ctx.loaded_capability_ids` or `ctx.available_capability_ids`.
 
-On-demand hooks cannot guard tools or actions that remain available while the hook's capability is unloaded. Use them for optional behavior, or bundle them in a [custom deferred capability](capabilities.md#lifecycle-hooks-with-deferred-workflows) whose relevant tools are also unavailable until the capability loads. Keep hooks that must apply to always-available tools in an always-available capability. For human-in-the-loop tool approval, use the [approval mechanisms](deferred-tools.md#human-in-the-loop-tool-approval) designed for that purpose.
+On-demand hooks provide model-facing progressive disclosure, not an execution security boundary: they cannot guard a tool call while their capability is unloaded. Use them for optional behavior. Put mandatory checks in an always-available hook or tool wrapper, an [argument validator](tools-advanced.md#args-validator), or the tool function itself. For human-in-the-loop tool approval, use the [approval mechanisms](deferred-tools.md#human-in-the-loop-tool-approval) designed for that purpose. See the [on-demand capability warning](capabilities.md#on-demand-capabilities) for details.
 
-The run-scoped hooks — `before_run` and `wrap_run` — are bound at the start of the run, so a capability the model loads mid-run won't get them for that run; they only fire when the capability is already loaded at the start (for example after resuming from message history). The capability's other hooks become eligible for subsequent dispatches as soon as loading succeeds, which may be later in the same graph step. `after_run` fires at the end of the run if the capability was loaded at any point during it.
+The run-scoped hooks (`before_run` and `wrap_run`) are bound at the start of the run, so a capability the model loads mid-run won't get them for that run; they only fire when the capability is already loaded at the start (for example after resuming from message history). The capability's other hooks become eligible for subsequent dispatches as soon as loading succeeds, which may be later in the same graph step. If the run reaches a result, `after_run` fires when the capability was loaded at any point during it; an unrecovered failure dispatches `on_run_error` instead.
 
 ## Hook types
 

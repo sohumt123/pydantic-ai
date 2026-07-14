@@ -49,15 +49,18 @@ The following capabilities are deferred and can be loaded using the `load_capabi
 - refunds: Use for refund eligibility, refund status, or processing a refund.
 ```
 
-The model does not receive the refund instructions, and `refund_status` is not callable yet. Depending on the active model, Pydantic AI may also send provider/tool-search plumbing to preserve the hidden state; that plumbing does not expose the refund tool until the capability is loaded. The exchange unfolds across model requests within a single `agent.run_sync` call:
+The model does not receive the refund instructions or the `refund_status` definition yet. Depending on the active model, Pydantic AI may also send provider/tool-search plumbing to preserve the hidden state; that plumbing does not expose the refund tool definition until the capability is loaded. The exchange unfolds across model requests within a single `agent.run_sync` call:
 
 1. **Request 1.** The model sees the catalog above and the user's prompt. It calls the `load_capability` tool with `id='refunds'`.
-2. **Load.** Pydantic AI returns the capability's instructions — *"Always confirm the order ID before issuing a refund."* — as the tool result, and registers `refund_status` for the next request.
+2. **Load.** Pydantic AI returns the capability's instructions (*"Always confirm the order ID before issuing a refund."*) as the tool result and makes the `refund_status` definition visible on the next request.
 3. **Request 2.** The model now sees those instructions in history and `refund_status` in its tool list. It calls `refund_status(order_id='ABC-123')` and answers the user from the result.
 
 Already-loaded capabilities stay loaded for the rest of the run — the model never needs to re-open one.
 
-Loading activates the whole bundle, not just instructions: the capability's function tools, model settings, and lifecycle hooks come live together (see [What you can defer](#what-you-can-defer)). It's a one-line change to a capability you already register, it works on [every provider](#cross-provider-behavior), and it [survives history replay](#resumable-across-runs).
+Loading discloses the whole bundle, not just instructions: function tool definitions become visible, model settings take effect, and eligible lifecycle hooks can run (see [What you can defer](#what-you-can-defer)). It's a one-line change to a capability you already register, it works on [every provider](#cross-provider-behavior), and it [survives history replay](#resumable-across-runs).
+
+!!! warning "On-demand loading is not an execution security boundary"
+    On-demand loading controls the instructions and tool definitions presented to the model. A deferred function tool remains registered in the runtime tool manager, so a model that emits its known name can currently reach tool execution while its definition is hidden; this is tracked in [#6472](https://github.com/pydantic/pydantic-ai/issues/6472). Put mandatory checks in an always-available hook or tool wrapper, an [argument validator](tools-advanced.md#args-validator), or the tool function itself. For human-in-the-loop approval, use the [approval mechanisms](deferred-tools.md#human-in-the-loop-tool-approval) designed for that purpose.
 
 !!! note
     The `load_capability` tool name is reserved whenever any on-demand capability is present. Capability `id` values must be stable and explicit — see [Resumable across runs](#resumable-across-runs).
@@ -67,14 +70,14 @@ Loading activates the whole bundle, not just instructions: the capability's func
 
 ### What you can defer
 
-Every part of a capability bundle activates together as a single unit:
+Loading updates every part of a capability bundle as a single unit:
 
 | Part | Before load | After load |
 |---|---|---|
 | Instructions (static or dynamic) | Not sent | Returned as the `load_capability` tool result; included in subsequent requests |
-| Function tools | Not exposed | Exposed on the next request |
+| Function tool definitions | Not exposed | Exposed on the next request |
 | Model settings (static or per-step) | Not applied | Merged into the run's settings for subsequent requests |
-| Lifecycle [hooks](#hooking-into-the-lifecycle) | Do not fire | Fire after the capability is loaded |
+| Lifecycle [hooks](#hooking-into-the-lifecycle) | Do not fire | Dispatch-time hooks become eligible; start-bound run hooks do not join mid-run ([details](hooks.md#on-demand-hooks)) |
 | [Native tools](native-tools.md) | Not exposed | Exposed on the next request — see [Cache implications](#cache-implications) |
 
 ### When to use it
@@ -82,7 +85,7 @@ Every part of a capability bundle activates together as a single unit:
 **Reach for on-demand capabilities when:**
 
 - the agent serves multiple distinct workflows (refunds, returns, fraud review, account security…) where most turns need one
-- a workflow needs *more than instructions* — its own tools, raised reasoning effort, request tracing — and those should travel together as a unit
+- a workflow needs *more than instructions*: its own tools, raised reasoning effort, and request logging that should travel together as a unit
 - you want skills-style progressive disclosure but also want the loaded bundle to bring tools and settings, not just a runbook
 
 **Skip it when:**
@@ -135,14 +138,14 @@ Several [`RunContext`][pydantic_ai.tools.RunContext] fields expose progressive-d
 - `ctx.available_capability_ids` — the currently-live capability IDs: always-available capabilities plus `ctx.loaded_capability_ids`.
 - `ctx.capability_loaded` — only meaningful while Pydantic AI is running a capability-owned hook or callback. It is scoped to that capability; deferred hooks and callbacks are skipped until this value would be true.
 - `ctx.discovered_tool_names` — deferred function tools revealed by tool search. This is tool-level discovery, separate from capability-level loading.
-- `ctx.available_tool_names` — function tool names currently known as available: always-visible tools from the current step's assembled tool manager plus tool-search discoveries reconstructed from history. Early hooks such as `before_run` may see only the history-derived discovered names, or an empty set if none exist yet, before tool definitions have been prepared. See [Hook ordering](hooks.md#hook-ordering) for how hook timing affects what is populated.
+- `ctx.available_tool_names`: function tool names the runtime currently considers available for model-facing disclosure, including always-visible tools from the current step's assembled tool manager plus tool-search discoveries reconstructed from history. Early hooks such as `before_run` may see only the history-derived discovered names, or an empty set if none exist yet, before tool definitions have been prepared. A same-step capability load can add names before the next model request receives their definitions, so this set is neither evidence of what the model has already seen nor an execution allowlist. See [Hook ordering](hooks.md#hook-ordering) for how hook timing affects what is populated.
 - `ctx.usage_limits` — the [`UsageLimits`][pydantic_ai.usage.UsageLimits] the run is enforcing (defaulting to `UsageLimits()` when none were passed, so it's only `None` outside of a run), alongside `ctx.usage` for the usage so far. A capability can read the run's limits to disclose or adapt to the remaining budget (e.g. budget disclosure) without being configured with a duplicate copy. Treat it as read-only: it's the live object the run enforces against, so mutating a field would change what the run enforces on subsequent requests.
 
-Loading a capability updates the capability state immediately, but the loaded bundle's function tools, native tools, and model settings take effect on the next model request.
+Loading a capability updates the capability state immediately. The loaded bundle's function and native tool definitions become visible, and its model settings take effect, on the next model request. Its hooks may become eligible for later dispatches in the same graph step.
 
 ### Cross-provider behavior
 
-On-demand capabilities work on every model. Where the provider exposes a native progressive-disclosure surface — Anthropic tool search on Sonnet 4.5+/Opus 4.5+/Haiku 4.5+, OpenAI Responses `tool_search` on GPT-5.4+ — Pydantic AI uses that surface so deferred function tools stay out of the prompt prefix. Standalone deferred tools can use the provider's hosted search; tools owned by on-demand capabilities use client-executed local search through the native surface so tools from unloaded capabilities cannot leak. On other providers, a local `search_tools` function tool handles discovery: the initial context shrinks the same way, but cache stability across loads is not guaranteed.
+On-demand capabilities work on every model. Where the provider exposes a native progressive-disclosure surface (Anthropic tool search on Sonnet 4.5+/Opus 4.5+/Haiku 4.5+, or OpenAI Responses `tool_search` on GPT-5.4+), Pydantic AI uses that surface so deferred function tool definitions stay out of the prompt prefix. Standalone deferred tools can use the provider's hosted search; tools owned by on-demand capabilities use client-executed local search through the native surface, which only returns definitions owned by loaded capabilities. On other providers, a local `search_tools` function tool handles discovery: the initial context shrinks the same way, but cache stability across loads is not guaranteed.
 
 #### Cache implications {#cache-implications}
 
@@ -181,13 +184,13 @@ def refund_status(ctx: RunContext[None], order_id: str) -> str:
 
 In addition to `@capability.tool` and `@capability.tool_plain`, you can pass existing functions or [`Tool`][pydantic_ai.tools.Tool] instances via `tools=`, or hand in one or more [toolsets](toolsets.md) via `toolsets=`. For dynamic instructions, use the [`@capability.instructions`][pydantic_ai.capabilities.Capability.instructions] decorator. For a dynamic catalog entry, pass a callable as `description=`.
 
-`@capability.tool` and `@capability.tool_plain` mirror [`@agent.tool`](tools.md#registering-function-tools-via-decorator) exactly, including the `defer_loading` argument. On a deferred capability that per-tool flag is a no-op — the capability gates all its tools as a unit — so it only has an effect on a non-deferred `Capability`, where it opts an individual tool into [tool search](tools-advanced.md#tool-search) discovery.
+`@capability.tool` and `@capability.tool_plain` mirror [`@agent.tool`](tools.md#registering-function-tools-via-decorator) exactly, including the `defer_loading` argument. On a deferred capability that per-tool flag is a no-op because the capability defers all its model-facing tool definitions as a unit. It only has an effect on a non-deferred `Capability`, where it opts an individual tool into [tool search](tools-advanced.md#tool-search) discovery.
 
 For anything beyond instructions, function tools, toolsets, and descriptions — model settings, hooks, native tools, wrapper toolsets, or custom per-run logic — subclass [`AbstractCapability`][pydantic_ai.capabilities.AbstractCapability] directly. When subclassing, override [`get_description`][pydantic_ai.capabilities.AbstractCapability.get_description] if the catalog entry needs to vary by run.
 
 ### Beyond instructions: tools, settings, hooks, native tools {#beyond-instructions}
 
-The [`Capability`][pydantic_ai.capabilities.Capability] example above deferred instructions and a function tool, but the same flag gates the whole bundle — what the model knows, what it can do, and how it does it (see [What you can defer](#what-you-can-defer)). The snippets below show the remaining pieces in turn: model settings, hooks, and native tools.
+The [`Capability`][pydantic_ai.capabilities.Capability] example above deferred instructions and a function tool, but the same flag controls model-facing disclosure for the whole bundle (see [What you can defer](#what-you-can-defer)). The snippets below show the remaining pieces in turn: model settings, hooks, and native tools.
 
 #### Deferred model settings
 
@@ -221,7 +224,7 @@ agent = Agent(
 
 #### Lifecycle hooks with deferred workflows
 
-Hooks can live on deferred capabilities too. This is useful for optional behavior tied to a specific workflow, such as request tracing. The hooks do not run until the model loads the capability that owns them:
+Hooks can live on deferred capabilities too. This is useful for optional behavior tied to a specific workflow, such as verbose request logging. The hooks do not run until the model loads the capability that owns them:
 
 ```python {title="deferred_hooks.py"}
 from dataclasses import dataclass
@@ -231,28 +234,28 @@ from pydantic_ai.capabilities import AbstractCapability
 
 
 @dataclass
-class ResearchWorkflow(AbstractCapability[None]):
-    id: str = 'research'
-    description: str = 'Use for multi-source research.'
+class DetailedAnswerWorkflow(AbstractCapability[None]):
+    id: str = 'detailed-answers'
+    description: str = 'Use when the user asks for a detailed explanation.'
     defer_loading: bool = True
 
     def get_instructions(self) -> str:
-        return 'Compare at least two sources and cite them.'
+        return 'Organize the answer with headings and include a short example.'
 
     async def before_model_request(
         self,
         ctx: RunContext[None],
         request_context: ModelRequestContext,
     ) -> ModelRequestContext:
-        print(f'Research request at step {ctx.run_step}: {len(request_context.messages)} messages')
+        print(f'Detailed request at step {ctx.run_step}: {len(request_context.messages)} messages')
         return request_context
 
 
-agent = Agent('openai-responses:gpt-5.4', capabilities=[ResearchWorkflow()])
+agent = Agent('openai-responses:gpt-5.4', capabilities=[DetailedAnswerWorkflow()])
 ```
 
 !!! note "Checking other capabilities"
-    `ctx.capability_loaded` is scoped to the capability whose hook is currently running. For an always-on hook capability, it is always true. To check whether another deferred capability has been loaded, look for its ID in `ctx.loaded_capability_ids`, for example `if 'research' in ctx.loaded_capability_ids:`. Keep hooks that must apply to always-available tools in an always-available capability. For human-in-the-loop tool approval, use the [approval mechanisms](deferred-tools.md#human-in-the-loop-tool-approval) designed for that purpose.
+    `ctx.capability_loaded` is scoped to the capability whose hook is currently running. For an always-on hook capability, it is always true. To check whether another deferred capability has been loaded, look for its ID in `ctx.loaded_capability_ids`, for example `if 'detailed-answers' in ctx.loaded_capability_ids:`. Keep hooks that must apply to always-available tools in an always-available capability. For human-in-the-loop tool approval, use the [approval mechanisms](deferred-tools.md#human-in-the-loop-tool-approval) designed for that purpose.
 
 #### Deferred native tools
 
@@ -280,9 +283,9 @@ agent = Agent(
 A realistic on-demand capability rarely consists of just one piece. The example below defines a customer-support agent with two deferred workflows that exercise different parts of the bundle:
 
 - `orders` — instructions plus a function tool, defined inline with [`Capability`][pydantic_ai.capabilities.Capability].
-- `returns` — instructions, a function tool, raised reasoning effort, *and* request tracing, all bundled as one [`AbstractCapability`][pydantic_ai.capabilities.AbstractCapability] subclass.
+- `returns`: instructions, a function tool, raised reasoning effort, *and* request logging, all bundled as one [`AbstractCapability`][pydantic_ai.capabilities.AbstractCapability] subclass.
 
-For those workflows, turn 1 exposes only the two-line catalog. Base instructions, always-on tools, the framework-managed `load_capability` tool, and any provider/tool-search plumbing still appear as usual. Loading `returns` activates its instructions, function tool, higher reasoning effort, *and* request tracing together — that's what we mean by bundle-level disclosure.
+For those workflows, turn 1 exposes only the two-line catalog. Base instructions, always-on tools, the framework-managed `load_capability` tool, and any provider/tool-search plumbing still appear as usual. Loading `returns` reveals its instructions and function tool definition while activating higher reasoning effort and request logging. That's what we mean by bundle-level disclosure.
 
 ```python {title="support_agent.py"}
 from dataclasses import dataclass
@@ -293,8 +296,15 @@ from pydantic_ai.toolsets import AgentToolset, FunctionToolset
 
 
 @dataclass
+class Order:
+    item: str
+    status: str
+    return_eligible: bool
+
+
+@dataclass
 class Store:
-    orders: dict[str, str]
+    orders: dict[str, Order]
 
 
 # Workflow 1: instructions + function tool, defined inline.
@@ -309,10 +319,13 @@ orders = Capability[Store](
 @orders.tool
 def order_status(ctx: RunContext[Store], order_id: str) -> str:
     """Look up shipping or delivery status for an order."""
-    return ctx.deps.orders.get(order_id, f'No order found with id {order_id}.')
+    order = ctx.deps.orders.get(order_id)
+    if order is None:
+        return f'No order found with id {order_id}.'
+    return f'Order {order_id} ({order.item}): {order.status}.'
 
 
-# Workflow 2: instructions + tool + per-step model settings + request tracing,
+# Workflow 2: instructions + tool + per-step model settings + request logging,
 # all hidden until the model loads `returns`.
 returns_tools = FunctionToolset[Store]()
 
@@ -320,10 +333,11 @@ returns_tools = FunctionToolset[Store]()
 @returns_tools.tool
 def return_eligibility(ctx: RunContext[Store], order_id: str) -> str:
     """Check whether an order is eligible for return."""
-    item = ctx.deps.orders.get(order_id)
-    if item is None:
+    order = ctx.deps.orders.get(order_id)
+    if order is None:
         return f'No order found with id {order_id}.'
-    return f'Order {order_id} ({item}) is eligible for return.'
+    eligibility = 'eligible' if order.return_eligible else 'not eligible'
+    return f'Order {order_id} ({order.item}) is {eligibility} for return.'
 
 
 @dataclass
@@ -339,7 +353,7 @@ class ReturnsWorkflow(AbstractCapability[Store]):
         return returns_tools
 
     def get_model_settings(self) -> ModelSettings:
-        # Raise reasoning effort just for policy-heavy workflows.
+        # Raise reasoning effort just for returns workflows.
         return ModelSettings(extra_body={'reasoning_effort': 'high'})
 
     async def before_model_request(
@@ -359,26 +373,22 @@ support_agent = Agent(
 )
 ```
 
-A "where is my order?" request loads only `orders`. A "can I return my order?" request loads only `returns` — and from that point on, subsequent model requests use the tracing hook *and* benefit from the raised reasoning effort, without either applying on requests that never touched the workflow.
+A "where is my order?" request loads only `orders`. A "can I return my order?" request loads only `returns`. From that point on, subsequent model requests use the logging hook *and* benefit from the raised reasoning effort; neither applies to requests that never touched the workflow.
 
-### Requiring guidance before tool use
+### Observing loaded capabilities
 
-To make the model load task-specific guidance before using a related tool, keep the hook always available and check `ctx.loaded_capability_ids`:
+An always-on hook can inspect `ctx.loaded_capability_ids` to add workflow context to logs or metrics:
 
-```python {title="runbook_required.py"}
-from dataclasses import dataclass, field
+```python {title="capability_logging.py"}
+from dataclasses import dataclass
 
-from pydantic_ai import Agent, ModelRetry, RunContext, ToolDefinition
+from pydantic_ai import Agent, RunContext, ToolDefinition
 from pydantic_ai.capabilities import AbstractCapability, Capability, ValidatedToolArgs
 from pydantic_ai.messages import ToolCallPart
 
 
 @dataclass
-class GuidanceRequired(AbstractCapability[None]):
-    """Bounces a tool call back until the matching guidance has been loaded."""
-
-    requirements: dict[str, str] = field(default_factory=dict)
-
+class CapabilityLogging(AbstractCapability[None]):
     async def before_tool_execute(
         self,
         ctx: RunContext[None],
@@ -387,18 +397,14 @@ class GuidanceRequired(AbstractCapability[None]):
         tool_def: ToolDefinition,
         args: ValidatedToolArgs,
     ) -> ValidatedToolArgs:
-        required = self.requirements.get(call.tool_name)
-        if required and required not in ctx.loaded_capability_ids:
-            raise ModelRetry(
-                f'Call the `load_capability` tool with `id={required!r}` and follow its '
-                f'guidance before calling `{tool_def.name}`.'
-            )
+        loaded = ', '.join(sorted(ctx.loaded_capability_ids)) or 'none'
+        print(f'Calling {tool_def.name} ({call.tool_call_id}); loaded capabilities: {loaded}')
         return args
 
 
 reporting_guidelines = Capability(
     id='reporting-guidelines',
-    description='Read before generating reports. Formatting and citation rules.',
+    description='Formatting and citation guidance for reports.',
     instructions='Use ISO 8601 dates and cite the source for every metric.',
     defer_loading=True,
 )
@@ -406,10 +412,7 @@ reporting_guidelines = Capability(
 
 agent = Agent(
     'openai-responses:gpt-5.4',
-    capabilities=[
-        reporting_guidelines,
-        GuidanceRequired(requirements={'generate_report': 'reporting-guidelines'}),
-    ],
+    capabilities=[reporting_guidelines, CapabilityLogging()],
 )
 
 
@@ -419,9 +422,7 @@ def generate_report(period: str) -> str:
     return f'Report for {period} generated.'
 ```
 
-The model sees `generate_report` from turn 1. If it tries to call it before opening `reporting-guidelines`, the hook bounces the call back with a message pointing at the exact `load_capability` tool call to make. Once the guidance is loaded, the tool can run. This guarantees that the guidance was loaded, not that the model followed it; enforce business rules inside the tool or an [argument validator](tools-advanced.md#args-validator). For human-in-the-loop tool approval, use the [approval mechanisms](deferred-tools.md#human-in-the-loop-tool-approval) designed for that purpose.
-
-Because the loaded set is runtime data on [`RunContext`][pydantic_ai.tools.RunContext], the pattern generalises: always-on hooks can tag traces with the loaded set or route calls back until task-specific guidance is available.
+Because the loaded set is runtime data on [`RunContext`][pydantic_ai.tools.RunContext], this hook can annotate each tool log with the deferred workflows loaded at dispatch time. A `load_capability` call may update the set before another tool from the same model response is dispatched, so the set does not prove that the model saw or followed the loaded instructions before emitting that tool call. Treat it as observational context, not an authorization or sequencing check. Enforce mandatory rules inside the tool or an [argument validator](tools-advanced.md#args-validator). For human-in-the-loop tool approval, use the [approval mechanisms](deferred-tools.md#human-in-the-loop-tool-approval) designed for that purpose.
 
 ### Loading skills from Markdown files
 
@@ -472,7 +473,7 @@ Each file shows up in the model's catalog as its `id` plus `description`; the bo
 !!! note "Composes with"
     On-demand capabilities are orthogonal to the rest of the framework — they layer onto features you may already be using:
 
-    - **[Tool search](tools-advanced.md#tool-search)** — capability-level `defer_loading=True` gates the whole bundle as a unit; for per-*tool* discovery, set tool-level `defer_loading=True` on a non-deferred capability or on `@agent.tool`.
+    - **[Tool search](tools-advanced.md#tool-search)**: capability-level `defer_loading=True` reveals the whole bundle to the model as a unit; for per-*tool* discovery, set tool-level `defer_loading=True` on a non-deferred capability or on `@agent.tool`.
     - **[MCP servers](mcp/client.md)** — the [`MCP`][pydantic_ai.capabilities.MCP] capability accepts `defer_loading=True`, hiding the server's full tool list until the model opts in.
     - **[Native tools](native-tools.md)** — [`WebSearch`][pydantic_ai.capabilities.WebSearch], [`WebFetch`][pydantic_ai.capabilities.WebFetch], [`ImageGeneration`][pydantic_ai.capabilities.ImageGeneration], and [`MCP`][pydantic_ai.capabilities.MCP] all defer the same way as function tools (see [Cache implications](#cache-implications)).
     - **[Hooks](hooks.md)** — lifecycle hooks declared on a deferred capability (or via a deferred [`Hooks`][pydantic_ai.capabilities.Hooks] capability) stay dormant until the model opts in.
