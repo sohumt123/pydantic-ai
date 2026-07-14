@@ -2188,6 +2188,18 @@ def test_generate_user_output_format_multiple(mistral_api_key: str):
             {'counts': [1, True, 3]},
             False,
         ),
+        (
+            'Boolean accepts bool',
+            {'required': ['flag'], 'properties': {'flag': {'type': 'boolean'}}},
+            {'flag': True},
+            True,
+        ),
+        (
+            'Boolean rejects int',
+            {'required': ['flag'], 'properties': {'flag': {'type': 'boolean'}}},
+            {'flag': 1},
+            False,
+        ),
     ],
 )
 def test_validate_required_json_schema(desc: str, schema: dict[str, Any], data: dict[str, Any], expected: bool) -> None:
